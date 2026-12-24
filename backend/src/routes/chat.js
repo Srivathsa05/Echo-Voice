@@ -1,5 +1,6 @@
 import express from 'express';
 import { sessionStore } from '../utils/sessionStore.js';
+import { consultationModel } from '../models/consultationModel.js';
 import { processingService } from '../services/processingService.js';
 import { validate } from '../middleware/validation.js';
 import { chatSchema } from '../validators/uploadValidator.js';
@@ -10,31 +11,56 @@ import OpenAI from 'openai';
 const router = express.Router();
 const openai = new OpenAI({ apiKey: config.openai.apiKey });
 
+// Looks up a consultation in the database first, then in the in-memory session store
+async function findConsultation(sessionId) {
+  if (process.env.DATABASE_URL) {
+    try {
+      const record = await consultationModel.getFullConsultation(sessionId);
+      if (record?.transcript) {
+        return {
+          doctorName: record.doctor_name,
+          patientName: record.patient_name,
+          createdAt: record.created_at,
+          specialty: record.specialty,
+          transcriptText: record.transcript.cleaned_text || record.transcript.raw_text,
+          summary: record.summary || {}
+        };
+      }
+    } catch (dbError) {
+      logger.warn('Could not fetch consultation from database:', dbError.message);
+    }
+  }
+
+  const session = await sessionStore.getSession(sessionId);
+  if (!session?.transcript) return null;
+
+  return {
+    doctorName: session.doctorName,
+    patientName: session.patientName,
+    createdAt: session.createdAt,
+    specialty: session.specialty || 'General Practice',
+    transcriptText: session.transcript.cleanedText || session.transcript.rawText,
+    summary: session.summary || {}
+  };
+}
+
 router.post('/', async (req, res, next) => {
   try {
     const { question, sessionId } = req.body;
 
     logger.info('Chat request received:', { question, sessionId });
 
-    // If sessionId provided, try to fetch consultation from database
-    if (sessionId) {
-      try {
-        logger.info('Fetching consultation from database for sessionId:', sessionId);
-        const consultation = await consultationModel.getFullConsultation(sessionId);
-        
-        logger.info('Consultation fetched:', consultation ? 'Found' : 'Not found');
-        
-        if (consultation && consultation.transcript) {
-          // Use consultation transcript for context
-          const transcriptText = consultation.transcript.cleaned_text || consultation.transcript.raw_text;
-          const summary = consultation.summary || {};
-          
-          const systemPrompt = `You are Echo, a helpful medical assistant. You have access to the following consultation transcript and summary. Use this information to answer the patient's questions accurately.
+    const consultation = sessionId ? await findConsultation(sessionId) : null;
+
+    if (consultation) {
+      const { transcriptText, summary } = consultation;
+
+      const systemPrompt = `You are Echo, a helpful medical assistant. You have access to the following consultation transcript and summary. Use this information to answer the patient's questions accurately.
 
 Consultation Summary:
-- Doctor: ${consultation.doctor_name}
-- Patient: ${consultation.patient_name}
-- Date: ${consultation.created_at}
+- Doctor: ${consultation.doctorName}
+- Patient: ${consultation.patientName}
+- Date: ${consultation.createdAt}
 - Specialty: ${consultation.specialty}
 
 Key Findings:
@@ -47,29 +73,25 @@ ${transcriptText.slice(-2000)}
 
 Answer the patient's question based on this consultation. If the information is not available in the consultation, say so and advise them to consult their doctor. Keep answers concise and easy to understand.`;
 
-          const completion = await openai.chat.completions.create({
-            model: config.openai.gptModel,
-            messages: [
-              {
-                role: 'system',
-                content: systemPrompt
-              },
-              {
-                role: 'user',
-                content: question
-              }
-            ],
-            max_tokens: 500,
-            temperature: 0.7
-          });
+      const completion = await openai.chat.completions.create({
+        model: config.openai.gptModel,
+        messages: [
+          {
+            role: 'system',
+            content: systemPrompt
+          },
+          {
+            role: 'user',
+            content: question
+          }
+        ],
+        max_tokens: 500,
+        temperature: 0.7
+      });
 
-          return res.json({
-            answer: completion.choices[0].message.content
-          });
-        }
-      } catch (dbError) {
-        logger.warn('Could not fetch consultation from database, using fallback:', dbError.message);
-      }
+      return res.json({
+        answer: completion.choices[0].message.content
+      });
     }
 
     // Fallback: No sessionId or consultation not found - use general medical assistant

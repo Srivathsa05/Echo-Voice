@@ -158,6 +158,11 @@ function Dashboard() {
       if (!response.ok) throw new Error("Failed to fetch results");
       const data = await response.json();
       setResults(data);
+      setSessionId(sid);
+      // The chat widget reads the session from the URL
+      const url = new URL(window.location.href);
+      url.searchParams.set("sessionId", sid);
+      window.history.replaceState(window.history.state, "", url);
       setParticipants({ doctor: data.doctorName, patient: data.patientName });
       
       setTimeout(() => {
@@ -176,6 +181,9 @@ function Dashboard() {
 
   const handleDone = () => {
     console.log('Done button clicked');
+    const url = new URL(window.location.href);
+    url.searchParams.delete("sessionId");
+    window.history.replaceState(window.history.state, "", url);
     setResults(null);
     setSessionId(null);
     setStage("idle");
